@@ -60,6 +60,49 @@ class _OvRBinaryWrapper:
 # ============================================================
 # Decorator for enabling binary quantification behavior
 # ============================================================
+def _make_binary_delegator(base_method, original_method):
+    """Build a per-class wrapper that forwards to ``base_method``.
+
+    One fresh function object per decorated class, and that is the whole
+    point. ``BinaryQuantifier.fit``, ``.predict`` and ``.aggregate`` are each a
+    single function object shared by every class this module decorates. Writing
+    ``__doc__``, ``__signature__``, ``__qualname__`` and ``__module__`` onto
+    them -- which is what applying ``functools.wraps`` directly to them does --
+    writes onto that one shared object, so each decorated class overwrote the
+    metadata the previous one had set and whichever class was decorated last at
+    import time won, globally, for every quantifier.
+
+    Runtime dispatch was never affected: it goes through the per-class
+    ``_original_*`` attribute. Introspection was: ``inspect.signature``,
+    ``help()`` and Sphinx ``autodoc`` all reported the last-decorated class's
+    calling convention for every quantifier in the library.
+
+    Parameters
+    ----------
+    base_method : callable
+        The binary-aware implementation to forward to, taken from
+        :class:`BinaryQuantifier`.
+    original_method : callable
+        The decorated class's own method, whose metadata the wrapper adopts so
+        that callers read the real calling convention.
+
+    Returns
+    -------
+    callable
+        A new function, unique to this class, carrying ``original_method``'s
+        documentation and signature.
+    """
+    @functools.wraps(original_method)
+    def delegator(self, *args, **kwargs):
+        return base_method(self, *args, **kwargs)
+
+    # ``functools.wraps`` already sets ``__wrapped__``, which ``signature``
+    # follows by default; setting ``__signature__`` as well keeps the answer
+    # right for the callers that pass ``follow_wrapped=False``.
+    delegator.__signature__ = signature(original_method)
+    return delegator
+
+
 def binary_quantifier(_cls=None, *, strategy_attr="strategy"):
     """Decorator to enable binary quantification extensions (One-vs-Rest or One-vs-One).
 
@@ -117,23 +160,13 @@ def binary_quantifier(_cls=None, *, strategy_attr="strategy"):
     def decorate(cls):
         cls._binary_strategy_attr = strategy_attr
 
-        if check_has_method(cls, "fit"):
-            cls._original_fit = cls.fit
-            cls.fit = functools.wraps(cls._original_fit)(BinaryQuantifier.fit)
-            cls.fit.__doc__ = cls._original_fit.__doc__
-            cls.fit.__signature__ = signature(cls._original_fit)
-
-        if check_has_method(cls, "predict"):
-            cls._original_predict = cls.predict
-            cls.predict = functools.wraps(cls._original_predict)(BinaryQuantifier.predict)
-            cls.predict.__doc__ = cls._original_predict.__doc__
-            cls.predict.__signature__ = signature(cls._original_predict)
-
-        if check_has_method(cls, "aggregate"):
-            cls._original_aggregate = cls.aggregate
-            cls.aggregate = functools.wraps(cls._original_aggregate)(BinaryQuantifier.aggregate)
-            cls.aggregate.__doc__ = cls._original_aggregate.__doc__
-            cls.aggregate.__signature__ = signature(cls._original_aggregate)
+        for name in ("fit", "predict", "aggregate"):
+            if not check_has_method(cls, name):
+                continue
+            original = getattr(cls, name)
+            setattr(cls, f"_original_{name}", original)
+            setattr(cls, name,
+                     _make_binary_delegator(getattr(BinaryQuantifier, name), original))
 
         cls.fit_predict = BinaryQuantifier.fit_predict
         return cls

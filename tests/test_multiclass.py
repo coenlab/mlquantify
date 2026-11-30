@@ -1,4 +1,6 @@
 """Tests for the multiclass strategy registry (OvR / OvO / custom)."""
+import inspect
+
 import numpy as np
 import pytest
 from sklearn.linear_model import LogisticRegression
@@ -12,7 +14,8 @@ from mlquantify.multiclass import (
     OvOStrategy,
     _STRATEGIES,
 )
-from mlquantify.matching import DyS
+from mlquantify.matching import DyS, HDy, SMM
+from mlquantify.meta import QuaDapt
 
 
 def _prev_array(p, classes):
@@ -96,3 +99,65 @@ def test_register_custom_strategy():
         np.testing.assert_allclose(a, b)
     finally:
         _STRATEGIES.pop("ovr_clone", None)
+
+
+# ---------------------------------------------------------------------------
+# binary_quantifier must not share one function object across every class
+#
+# ``BinaryQuantifier.fit``/``.predict``/``.aggregate`` are each one function
+# object. The decorator used to assign that same object to every class it
+# decorated and then write ``__doc__``, ``__signature__`` and ``__qualname__``
+# onto it, so the last class decorated at import time won globally and every
+# quantifier reported its calling convention. Dispatch still worked -- it goes
+# through the per-class ``_original_*`` -- but ``inspect.signature``, ``help()``
+# and Sphinx autodoc were wrong for every quantifier but one.
+# ---------------------------------------------------------------------------
+
+_DECORATED = [DyS, HDy, SMM, QuaDapt]
+
+
+def test_decorated_classes_do_not_share_one_method_object():
+    for name in ("fit", "predict", "aggregate"):
+        objetos = [id(getattr(cls, name)) for cls in _DECORATED
+                   if hasattr(cls, f"_original_{name}")]
+        assert len(objetos) == len(set(objetos)), (
+            f"{name} is the same function object on more than one class"
+        )
+
+
+@pytest.mark.parametrize("cls", _DECORATED, ids=lambda c: c.__name__)
+@pytest.mark.parametrize("name", ["fit", "predict", "aggregate"])
+def test_public_method_reports_its_own_class_metadata(cls, name):
+    original = getattr(cls, f"_original_{name}", None)
+    if original is None:
+        pytest.skip(f"{cls.__name__} does not define {name}")
+    publico = getattr(cls, name)
+
+    assert inspect.signature(publico) == inspect.signature(original)
+    assert inspect.signature(publico, follow_wrapped=False) == inspect.signature(original)
+    assert publico.__doc__ == original.__doc__
+    assert publico.__qualname__ == original.__qualname__
+    assert publico.__module__ == original.__module__
+
+
+def test_aggregate_signature_keeps_the_training_reference():
+    """The regression that sent a downstream port down the wrong path.
+
+    ``DyS.aggregate`` takes the training scores as its own argument. Read
+    through the shared object it looked like ``QuaDapt.aggregate``, whose
+    signature has no training reference at all.
+    """
+    parametros = list(inspect.signature(DyS.aggregate).parameters)
+    assert parametros == ["self", "test_scores", "train_scores", "y_train", "classes"]
+
+
+def test_decorated_dispatch_still_goes_through_the_binary_wrapper():
+    """Metadata is per class; behaviour must stay the binary-aware one."""
+    X, y = make_classification(n_samples=400, n_classes=3, n_informative=6,
+                               n_redundant=0, random_state=0)
+    q = DyS(LogisticRegression(max_iter=300))
+    q.strategy = "ovr"
+    q.fit(X, y)
+    prev = _prev_array(q.predict(X), np.unique(y))
+    assert prev.shape == (3,)
+    assert prev.sum() == pytest.approx(1.0)

@@ -27,6 +27,20 @@ All notable changes to mlquantify will be documented in this file.
 
 ### Fixed
 
+- **`QuaDapt` can be made reproducible: `random_state` reaches the MoSS draws.**
+  `MoSS` took a `random_state` and documented it as unused, drawing from the
+  process-global `np.random`; the two callers inside `QuaDapt` never passed one,
+  and `QuaDapt.__init__` had no such parameter, so the argument was unreachable
+  from the public API and two `aggregate` calls on identical inputs returned
+  different prevalences. `QuaDapt` now takes `random_state`, resolves it once
+  per `aggregate` and threads the generator through `best_mixture` into every
+  `MoSS` call, so the several draws of one estimate still differ from one
+  another while the estimate as a whole repeats; `best_mixture` and
+  `get_best_distance` accept it too. The variation was not only a nuisance: it
+  hid the 0.2.0 wiring bug in which `aggregate` never consulted the base
+  quantifier, invisible across 3.75M unseeded runs and obvious in one seeded
+  one. **`np.random.seed` no longer reaches these draws** -- pass
+  `random_state` instead. Unseeded behaviour is otherwise unchanged. (#19)
 - **`HDx` bins raw features on their own scale, and its estimates change.** It
   inherited the histogram range of its score-space siblings:
   `HistogramRepresentation` defaults to ``range=(0, 1)`` with

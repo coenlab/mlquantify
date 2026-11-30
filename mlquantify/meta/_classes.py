@@ -851,6 +851,13 @@ class QuaDapt(MetaquantifierMixin, BaseQuantifier):
 
         - ``'ovr'`` : one-vs-rest, one binary adaptation per class.
         - ``'ovo'`` : one-vs-one, one binary adaptation per class pair.
+    random_state : int, RandomState, Generator or None, default=None
+        Seeds the MoSS score simulation. Resolved once per ``aggregate`` and
+        threaded through the merging-factor search, so the several synthetic
+        draws of one estimate differ from one another while the estimate as a
+        whole repeats. With ``None`` every call draws afresh and two
+        ``aggregate`` calls on identical inputs may return different
+        prevalences.
 
     Attributes
     ----------
@@ -904,7 +911,10 @@ class QuaDapt(MetaquantifierMixin, BaseQuantifier):
         "quantifier": [BaseQuantifier],
         "merging_factors": ["array-like"],
         "measure": [Options(["hellinger", "topsoe", "probsymm", "sord"])],
-        "strategy": [Options(["ovr", "ovo"])]
+        "strategy": [Options(["ovr", "ovo"])],
+        # ``check_random_state`` also accepts a Generator, which the shared
+        # "random_state" keyword does not cover.
+        "random_state": ["random_state", np.random.Generator, None],
     }
 
     def __mlquantify_tags__(self):
@@ -917,11 +927,15 @@ class QuaDapt(MetaquantifierMixin, BaseQuantifier):
                  quantifier,
                  measure="topsoe",
                  merging_factors=np.arange(0.1, 1.0, 0.2),
-                 strategy="ovr"):
+                 strategy="ovr",
+                 random_state=None):
         self.quantifier = quantifier
         self.measure = measure
         self.merging_factors = merging_factors
         self.strategy = strategy
+        # Stored unmodified, as the scikit-learn convention this library
+        # follows requires; resolved into a generator in ``aggregate``.
+        self.random_state = random_state
 
 
     def fit(self, X, y):
@@ -1042,9 +1056,15 @@ class QuaDapt(MetaquantifierMixin, BaseQuantifier):
         {0: ..., 1: ...}
         """
         self.classes_ = resolve_aggregate_classes(self, classes, y_train)
-        _, _, best_m = self.best_mixture(predictions)
+        # Resolved once, then threaded through every draw of this estimate: the
+        # merging-factor search and the reference it finally builds must differ
+        # from one another, while the estimate as a whole repeats for a given
+        # ``random_state``.
+        rng = check_random_state(self.random_state)
+        _, _, best_m = self.best_mixture(predictions, random_state=rng)
 
-        moss_scores, moss_labels = self.MoSS(n=1000, alpha=0.5, merging_factor=best_m, classes=self.classes_)
+        moss_scores, moss_labels = self.MoSS(n=1000, alpha=0.5, merging_factor=best_m,
+                                             classes=self.classes_, random_state=rng)
 
         prevalences = self.quantifier.aggregate(predictions, moss_scores, moss_labels)
 
@@ -1052,7 +1072,7 @@ class QuaDapt(MetaquantifierMixin, BaseQuantifier):
         return prevalences
 
 
-    def best_mixture(self, predictions):
+    def best_mixture(self, predictions, random_state=None):
         """Find the merging factor and prevalence that best match the test scores.
 
         Evaluates each candidate value in ``merging_factors`` by generating a
@@ -1064,6 +1084,10 @@ class QuaDapt(MetaquantifierMixin, BaseQuantifier):
         ----------
         predictions : ndarray of shape (n_samples,) or (n_samples, 2)
             Posterior probabilities or positive-class scores for the test set.
+        random_state : int, RandomState, Generator or None, default=None
+            Seeds the synthetic draws of the search. ``aggregate`` passes the
+            generator it resolved from ``self.random_state``, so one candidate's
+            draw does not repeat the previous one's.
 
         Returns
         -------
@@ -1082,11 +1106,14 @@ class QuaDapt(MetaquantifierMixin, BaseQuantifier):
 
         MF = np.atleast_1d(np.round(self.merging_factors, 2)).astype(float)
 
+        rng = check_random_state(random_state)
+
         distances = []
         alphas = []
 
         for mf in MF:
-            scores, labels = self.MoSS(n=1000, alpha=0.5, merging_factor=mf)
+            scores, labels = self.MoSS(n=1000, alpha=0.5, merging_factor=mf,
+                                       random_state=rng)
             pos_scores = scores[labels == self.classes_[1]][:, 1]
             neg_scores = scores[labels == self.classes_[0]][:, 1]
 
@@ -1179,20 +1206,26 @@ class QuaDapt(MetaquantifierMixin, BaseQuantifier):
 
         return float(prevalences[1]), float(distance)
 
-    def get_best_distance(self, predictions):
+    def get_best_distance(self, predictions, random_state=None):
         """Return the minimum distribution distance achieved across all merging factors.
 
         Parameters
         ----------
         predictions : ndarray of shape (n_samples,) or (n_samples, 2)
             Posterior probabilities or positive-class scores for the test set.
+        random_state : int, RandomState, Generator or None, default=None
+            Seeds the synthetic draws of the search. Defaults to
+            ``self.random_state``, so the distance repeats whenever the estimate
+            would.
 
         Returns
         -------
         best_distance : float
             Lowest distance between the test distribution and any synthetic mix.
         """
-        _, distance, _ = self.best_mixture(predictions)
+        if random_state is None:
+            random_state = self.random_state
+        _, distance, _ = self.best_mixture(predictions, random_state=random_state)
 
         return distance
 
@@ -1220,8 +1253,11 @@ class QuaDapt(MetaquantifierMixin, BaseQuantifier):
         classes : array-like of length 2 or None, default=None
             Class labels for the negative and positive class respectively.
             If ``None``, labels ``0`` and ``1`` are used.
-        random_state : int or None, default=None
-            Unused; reserved for future reproducibility support.
+        random_state : int, RandomState, Generator or None, default=None
+            Seeds the uniform draws. Pass a generator to make several calls
+            read successive values from one stream, which is what
+            :meth:`aggregate` does; pass an int for a self-contained
+            reproducible draw. With ``None`` each call draws afresh.
 
         Returns
         -------
@@ -1275,10 +1311,12 @@ class QuaDapt(MetaquantifierMixin, BaseQuantifier):
         n_pos = int(n * alpha)
         n_neg = n - n_pos
 
+        rng = check_random_state(random_state)
+
         # Scores positivos
-        p_score = np.random.uniform(size=n_pos) ** merging_factor
+        p_score = rng.uniform(size=n_pos) ** merging_factor
         # Scores negativos
-        n_score = 1 - (np.random.uniform(size=n_neg) ** merging_factor)
+        n_score = 1 - (rng.uniform(size=n_neg) ** merging_factor)
 
         # Labels
         pos_labels = np.full(n_pos, pos_label)

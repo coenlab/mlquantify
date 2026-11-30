@@ -27,6 +27,20 @@ All notable changes to mlquantify will be documented in this file.
 
 ### Fixed
 
+- **`binary_quantifier` no longer corrupts `fit`/`predict`/`aggregate`
+  introspection for every quantifier.** The decorator rebound the three methods
+  to the *same shared function object* for every class it decorated and then
+  wrote `__doc__`, `__signature__`, `__qualname__` and `__module__` onto it, so
+  each class overwrote what the previous one had set and whichever class was
+  decorated last at import time won globally -- in practice `QuaDapt`.
+  `inspect.signature(DyS.aggregate)` reported `(self, predictions, y_train,
+  classes=None)` instead of DyS's own `(self, test_scores, train_scores,
+  y_train, classes=None)`, so the training reference looked as though it had
+  been dropped from the API; `help()` showed QuaDapt's docstring and Sphinx
+  autodoc documented every quantifier's `aggregate` as QuaDapt's. **No estimate
+  changes**: dispatch always went through the per-class `_original_*` attribute,
+  and only introspection was affected. Each decorated class now gets its own
+  wrapper closure. (#18)
 - **`HDx` bins raw features on their own scale, and its estimates change.** It
   inherited the histogram range of its score-space siblings:
   `HistogramRepresentation` defaults to ``range=(0, 1)`` with
